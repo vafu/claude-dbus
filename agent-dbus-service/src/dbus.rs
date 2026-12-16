@@ -154,13 +154,14 @@ pub struct SessionObject {
     pub requires_attention: bool,
     pub context_pct: f64,
     pub model_name: String,
+    pub provider_id: String,
     pub reasoning_effort: String,
     pub token_usage: agent_dbus_core::telemetry::TokenUsage,
     pub last_token_usage: agent_dbus_core::telemetry::TokenUsage,
     pub usage_epoch: u64,
     pub usage_revision: u64,
-    pub(crate) opencode_usage_events: std::collections::HashSet<String>,
-    pub(crate) opencode_usage_order: VecDeque<String>,
+    pub(crate) usage_events: std::collections::HashSet<String>,
+    pub(crate) usage_order: VecDeque<String>,
     pub cwd: String,
     pub cost_usd: f64,
     pub five_hour_usage_pct: f64,
@@ -188,6 +189,7 @@ struct SessionSnapshot {
     attention_reasons: Vec<String>,
     context_pct: f64,
     model_name: String,
+    provider_id: String,
     reasoning_effort: String,
     token_usage: agent_dbus_core::telemetry::TokenUsage,
     last_token_usage: agent_dbus_core::telemetry::TokenUsage,
@@ -230,13 +232,14 @@ impl Default for SessionObject {
             requires_attention: false,
             context_pct: 0.0,
             model_name: String::new(),
+            provider_id: String::new(),
             reasoning_effort: "unknown".to_owned(),
             token_usage: Default::default(),
             last_token_usage: Default::default(),
             usage_epoch: 0,
             usage_revision: 0,
-            opencode_usage_events: Default::default(),
-            opencode_usage_order: Default::default(),
+            usage_events: Default::default(),
+            usage_order: Default::default(),
             cwd: String::new(),
             cost_usd: 0.0,
             five_hour_usage_pct: 0.0,
@@ -377,6 +380,7 @@ impl SessionObject {
                 .collect(),
             context_pct: self.context_pct,
             model_name: self.model_name.clone(),
+            provider_id: self.provider_id.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
             token_usage: self.token_usage.clone(),
             last_token_usage: self.last_token_usage.clone(),
@@ -741,6 +745,9 @@ async fn emit_changed_properties(
     if before.model_name != after.model_name {
         iface.model_name_changed(emitter).await?;
     }
+    if before.provider_id != after.provider_id {
+        iface.provider_id_changed(emitter).await?;
+    }
     if before.reasoning_effort != after.reasoning_effort {
         iface.reasoning_effort_changed(emitter).await?;
     }
@@ -890,6 +897,11 @@ impl SessionObject {
     #[zbus(property)]
     fn model_name(&self) -> &str {
         &self.model_name
+    }
+
+    #[zbus(property)]
+    fn provider_id(&self) -> &str {
+        &self.provider_id
     }
 
     #[zbus(property)]

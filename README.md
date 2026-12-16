@@ -1,6 +1,6 @@
 # agent-dbus
 
-A Rust D-Bus service that bridges lifecycle hooks from agentic coding tools to D-Bus. It is intentionally tool-agnostic: Claude Code, Codex, Gemini CLI, or another hook-capable agent can all publish session state through the same service.
+A Rust D-Bus service that bridges lifecycle hooks from agentic coding tools to D-Bus. It is intentionally tool-agnostic: Claude Code, Codex, Gemini CLI, pi, or another hook-capable agent can all publish session state through the same service.
 
 > **Work in progress** - agent hook schemas differ by tool and may change. The bridge keeps a stable D-Bus surface and maps known hook events onto it.
 
@@ -25,7 +25,7 @@ agent-dbus                       (long-running service)
 agent-dbus-locusfs-proxy         (mirrors D-Bus sessions into locusfs nodes/symlinks)
 ```
 
-The service stores sessions under both agent name and session id, so `claude`, `codex`, and `gemini` sessions can run at the same time without object-path collisions.
+The service stores sessions under both agent name and session id, so `claude`, `codex`, `gemini`, and `pi` sessions can run at the same time without object-path collisions.
 
 Hook-based session end is not sufficient on its own: Codex exposes no `SessionEnd` command hook at all, and for every agent the hook never runs if the terminal is killed. So `agent-hook` reports the pid of the owning agent process and `agent-dbus` removes top-level session objects once that process exits. `agent-hook` identifies that process by walking up the process tree for an ancestor whose name contains the agent name; if none is found it reports no pid and the session is left unwatched, because reaping the wrong pid (a short-lived wrapper shell, say) would delete live sessions.
 
@@ -96,7 +96,8 @@ app-instance:<app-instance-id> --org.rsynapse.app-instance.agent-session--> agen
 ```
 
 Relations use `SetOne`, so one window or app instance points at one current
-agent session for that relation. Normal session removal unsets the matching
+agent session for that relation. Links are updated only when a session's
+transport metadata changes, and normal session removal unsets the matching
 relations when the stored `WindowId` or `AppInstanceId` is available.
 
 ## Legacy locusfs Symlink Mirror
@@ -308,6 +309,55 @@ When `agent-dbus` is not running (or `agent-hook` is missing), every plugin
 hook degrades to a silent no-op and OpenCode keeps working with its native
 approval prompts.
 
+## Configure Pi Hooks
+
+pi integrates through a TypeScript extension rather than command hooks. Copy
+`pi-extension/agent-dbus.ts` from this repository to
+`~/.pi/agent/extensions/agent-dbus.ts` (global) or
+`<project>/.pi/extensions/agent-dbus.ts` (project), then restart pi:
+
+```bash
+mkdir -p ~/.pi/agent/extensions
+cp pi-extension/agent-dbus.ts ~/.pi/agent/extensions/agent-dbus.ts
+```
+
+`agent-hook` must be on `PATH` (override with `AGENT_HOOK_BIN`). The extension
+forwards pi lifecycle into the same hook events the other agents use:
+
+| pi event | agent-dbus event |
+|----------|------------------|
+| `session_start` | `SessionStart` (also baselines resumed/forked history); `reload` sends `UpdateState` instead |
+| `before_agent_start` | `UserPromptSubmit` (thinking) |
+| `message_end` (assistant) | `Telemetry` (normalized usage) and `UpdateState` |
+| `tool_result` with usage | `Telemetry` (nested tool LLM work) |
+| `tool_execution_start` | `PreToolUse` (tool-use) |
+| `tool_execution_end` | `PostToolUse` (thinking) |
+| `agent_settled` | `Stop`, or `Interrupt` when the final response was aborted |
+| `session_before_compact` | `PreCompact` (compacting) |
+| `session_compact` / `session_compact_failed` | `PostCompact` + `UpdateState` (compaction usage becomes `Telemetry`) |
+| `session_tree` with a branch summary | `Telemetry` (branch-summary usage) |
+| `session_info_changed` | `UpdateState` (title sync) |
+| `model_select` / `thinking_level_select` | `Telemetry` (model/effort metadata) |
+| `agent_end` with error | `Notification` |
+| `session_shutdown` | `SessionEnd` (not on `reload`) |
+| `tool_call` | `PermissionRequest` when approvals are enabled |
+
+Approval behavior notes:
+
+- Approvals are opt-in. Pass `--agent-dbus-approvals` or set
+  `AGENT_DBUS_PI_APPROVALS=1`; without it pi runs its own tool flow and the
+  extension only mirrors passive events.
+- Only mutating tools are gated: `bash`, `powershell`, `edit`, and `write`.
+  Read-only tools such as `read`, `grep`, `find`, and `ls` never wait on the
+  bridge.
+- If no `io.github.AgentDBus.ApprovalUI` owns the bus name, the request returns
+  immediately and the tool runs normally. Denying in the shell UI blocks the
+  tool and reports a synthetic `PostToolUse` so pending attention clears.
+- pi reports `max` thinking as `xhigh`, the highest agent-dbus effort level.
+
+When `agent-dbus` is not running (or `agent-hook` is missing), every hook
+degrades to a silent no-op and pi keeps working.
+
 ## D-Bus Interface
 
 ### Root Object
@@ -354,6 +404,7 @@ that must watch `PropertiesChanged`.
 | `AttentionReasons` | `as` | Active attention reason keys, including `pending-request`, `request-user-input`, `plan-mode-prompt`, `agent-turn-complete`, `tool-suggestion`, and native Codex approval aliases |
 | `ContextPct` | `d` | Context window usage percentage when supplied by input |
 | `ModelName` | `s` | Active model slug or display name |
+| `ProviderId` | `s` | Configured provider id detected from the agent payload and profile. Codex resolves `openrouter` through its `CODEX_HOME` auth command to a key filename such as `openrouter-personal`; empty when unknown. Preserved when a later hook omits it |
 | `ReasoningEffort` | `s` | Selected effort: `unknown`, `none`, `minimal`, `low`, `medium`, `high`, or `xhigh` |
 | `TokenUsage` | `a{st}` | Provider-reported cumulative session token counters; absent keys are unavailable |
 | `LastTokenUsage` | `a{st}` | Latest reported model-request counters, not a whole user turn |
@@ -396,9 +447,99 @@ that must watch `PropertiesChanged`.
 | `Notification` | `s` | `message` - notification from a compatible hook |
 | `TokenUsageReported` | `(ttssssa{st}a{st})` | Coherent usage report: epoch, revision, source RFC3339 timestamp, turn id, model, reasoning effort, delta counters, cumulative counters |
 
+### Provider Usage Objects
+
+Provider usage is account-level and separate from per-session telemetry.
+Configure one or more OpenRouter inference keys in
+`$XDG_CONFIG_HOME/agent-dbus/providers.toml` (falling back to
+`~/.config/agent-dbus/providers.toml`):
+
+```toml
+[[providers]]
+name = "Personal OpenRouter"
+kind = "openrouter"
+key_file = "~/.secrets/openrouter-personal"
+management_key_file = "~/.secrets/openrouter-management"
+enabled = true
+refresh_seconds = 300
+```
+
+Relative key paths resolve against the config directory, `~/` expands to
+`$HOME`, and only the first non-empty line of a key file is read (trimmed,
+with an optional `Bearer ` prefix). Key material and key-file paths are never
+published on D-Bus or logged. The `Label` property is empty when the upstream
+label looks like a key or masked key; otherwise it carries a human label.
+The registry and key files are re-read without
+restarting the service. A provider id defaults to the key filename; Codex
+sessions use that same filename when resolving the account named by their
+profile's auth command.
+
+`management_key_file` is optional. When set, the provider also queries
+`POST https://openrouter.ai/api/v1/analytics/query` for per-model spend and
+publishes it as the model-usage fields. This needs an OpenRouter **management**
+key (inference keys get `403`); create a read-only one at
+`https://openrouter.ai/settings/management-keys` and keep it separate from the
+inference key. Without it, budgets and spend are still published but the model
+rows stay empty.
+
+**Manager path:** `/io/github/AgentDBus/providers`
+**Manager interface:** `io.github.AgentDBus1.Providers`
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `ProviderIds` | `as` | Configured provider ids |
+| `ProviderPaths` | `as` | Provider object paths |
+| `Revision` | `t` | Registry snapshot revision |
+| `ConfigError` | `s` | Last invalid-reload error; empty when the registry is valid |
+| `LastReloadUnix` | `t` | Last registry reload attempt, including failed reloads |
+
+Methods: `RefreshAll()`, `RefreshProvider(id)`, and `ReloadConfig()`.
+
+**Provider path:** `/io/github/AgentDBus/providers/<provider-id>`
+**Provider interface:** `io.github.AgentDBus1.Provider`
+
+Each provider object publishes `Id`, `Name`, `Kind`, `Enabled`, and `State`
+(`disabled`, `pending`, `ok`, or `error`). OpenRouter fields map directly from
+`GET https://openrouter.ai/api/v1/key`:
+
+- Limits: `HasLimit`, `LimitUsd`, `HasLimitRemaining`,
+  `LimitRemainingUsd`, `LimitReset`, `IncludeByokInLimit`.
+- Spend: `UsageUsd`, `UsageDailyUsd`, `UsageWeeklyUsd`, `UsageMonthlyUsd`,
+  and matching `ByokUsage*` fields.
+- Free tier: `IsFreeTier`, `FreeModelDailyUsed`,
+  `FreeModelDailyLimit`, `FreeModelDailyRemaining`.
+- Effective budget: `EffectiveBudget` as one optional row of `(scope, limit,
+  spend, remaining, reset interval, include BYOK)`. `Budgets` carries every
+  applicable account budget in the same shape.
+- Model usage: `ModelUsage` as rows of `(model, provider, requests, input
+  tokens, output tokens, total tokens, cost, unpriced requests)`, plus
+  `ModelUsageState` (`ok`, `empty`, or `unavailable`), `ModelUsageSource`,
+  `ModelUsageWindowDays`, and `ModelUsageError` (analytics only).
+- Health: `LastAttemptUnix`, `LastSuccessUnix`, `LastHttpStatus`,
+  `RefreshError`, `Stale`, and `Revision`; method `Refresh()` and signal
+  `Refreshed(revision)`.
+
+Budget rows have signature `a(sdddsb)` and model rows have signature
+`a(ssuuuu du)`. Consumers should treat the effective-budget list as empty when
+no budget applies; it carries one row otherwise. Model rows come from the
+analytics API when a `management_key_file` is configured: `ModelUsageState` is
+`ok`, `empty`, or `unavailable`, `ModelUsageSource` is `openrouter-analytics`,
+and `ModelUsageError` explains why rows are missing. AgentDBus does not publish
+the management key, key-file paths, or workspace identifiers.
+
+A failed refresh retains the last successful snapshot and reports the error.
+Backoff is 1, 2, 5, 10, then 30 minutes; a manual refresh retries immediately.
+`Stale` is true before the first success and after twice the configured
+refresh interval without a success.
+
+Multiple accounts share the provider kind `openrouter` but have distinct ids
+from their key filenames. Codex sessions resolve through the `CODEX_HOME`
+reported by `agent-hook`; if a session cannot be matched unambiguously, it
+keeps the generic `openrouter` value instead of guessing.
+
 ### Reasoning and token telemetry
 
-The vocabulary is provider-neutral; Codex and OpenCode implement it. Token
+The vocabulary is provider-neutral; Codex, OpenCode, and pi implement it. Token
 maps use `input`, `output`, `cache_read_input`, `cache_write_input`,
 `reasoning_output`, and `total`. Counts are unsigned 64-bit integers. Missing
 keys mean unavailable; an explicit zero means the producer reported zero.
@@ -457,10 +598,20 @@ Bridge reconnects receive cumulative snapshots without replaying them as live
 consumption. The plugin is loaded at OpenCode startup: after replacing it, quit
 and restart OpenCode to enable the new hooks.
 
-Plugin verification (no extra dependencies):
+pi's extension applies the same normalization: its native `input` excludes
+cache reads/writes, so the extension adds those buckets back, and its `output`
+already includes reasoning. It baselines the branch at `session_start` without
+replaying resumed or forked history, deduplicates live assistant messages by
+timestamp and response id, deduplicates tool-result usage by call id, and sends
+cumulative totals for bridge-restart recovery. Summarizer usage from compaction
+and branch-summary entries is reported as live consumption rather than baseline
+history. Model and thinking-level changes emit metadata-only telemetry.
+
+Plugin/extension verification (no extra dependencies):
 
 ```sh
 node --test opencode-plugin/agent-dbus.test.mjs
+node --test pi-extension/agent-dbus.test.mjs
 ```
 
 ### Introspect

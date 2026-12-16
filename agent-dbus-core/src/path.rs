@@ -1,6 +1,6 @@
 use zbus::zvariant::ObjectPath;
 
-use crate::constants::ROOT_PATH;
+use crate::constants::{PROVIDERS_PATH, ROOT_PATH};
 
 pub fn safe_path_segment(value: &str) -> String {
     let mut safe = String::new();
@@ -35,4 +35,9 @@ pub fn agent_session_node_key(agent_name: &str, session_id: &str) -> String {
 
 pub fn session_key(agent_name: &str, session_id: &str) -> String {
     format!("{}:{}", agent_name, session_id)
+}
+
+pub fn provider_path(id: &str) -> ObjectPath<'static> {
+    ObjectPath::try_from(format!("{PROVIDERS_PATH}/{}", safe_path_segment(id)))
+        .expect("safe path segments should always produce a valid object path")
 }

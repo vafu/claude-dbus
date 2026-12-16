@@ -59,6 +59,15 @@ test("normalizes exclusive buckets and counts unique steps, not message snapshot
   });
 });
 
+test("forwards the model provider id on session updates", async () => {
+  await fixture(async (plugin, events) => {
+    await request(plugin);
+    const updates = (await events()).filter(e => e.event !== "Telemetry");
+    assert.ok(updates.length > 0);
+    assert.equal(updates.at(-1).data.provider_id, "provider");
+  });
+});
+
 test("reads final mutable options and preserves each model's request attribution", async () => {
   await fixture(async (plugin, events) => {
     await request(plugin);

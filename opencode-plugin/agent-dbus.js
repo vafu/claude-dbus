@@ -70,7 +70,7 @@ export const AgentDbus = async (ctx) => {
     let entry = meta.get(sessionID);
     if (!entry) {
       entry = {
-        model: "unknown", cwd: directory, title: "", costUsd: 0, sub: "", effort: "unknown",
+        model: "unknown", providerId: "", cwd: directory, title: "", costUsd: 0, sub: "", effort: "unknown",
         baseline: {}, totals: {}, seed: undefined, delivery: Promise.resolve(), events: Promise.resolve(),
         messages: new Map(), messageRequests: new Map(), steps: new Set(), ended: false,
       };
@@ -82,6 +82,7 @@ export const AgentDbus = async (ctx) => {
   function remember(sessionID, patch) {
     const entry = cached(sessionID);
     if (patch.model) entry.model = patch.model;
+    if (patch.providerId) entry.providerId = patch.providerId;
     if (patch.cwd) entry.cwd = patch.cwd;
     if (patch.title) entry.title = patch.title;
     if (typeof patch.costUsd === "number") entry.costUsd = patch.costUsd;
@@ -95,6 +96,7 @@ export const AgentDbus = async (ctx) => {
       session_id: sessionID,
       cwd: entry.cwd || directory,
       model: entry.model,
+      provider_id: entry.providerId,
       reasoning_effort: entry.effort,
       usage_baseline: entry.baseline,
       session_title: entry.title,
@@ -273,6 +275,8 @@ export const AgentDbus = async (ctx) => {
         if (!sessionID) return;
         const model = modelName(input.model);
         if (model) remember(sessionID, { model });
+        const providerId = providerName(input.model);
+        if (providerId) remember(sessionID, { providerId });
         await fire("UserPromptSubmit", sessionID);
       } catch {}
     },
@@ -283,6 +287,8 @@ export const AgentDbus = async (ctx) => {
         if (!sessionID) return;
         const model = modelName(input.model);
         if (model) remember(sessionID, { model });
+        const providerId = providerName(input.model);
+        if (providerId) remember(sessionID, { providerId });
         const entry = cached(sessionID);
         entry.request = { model, parent: input.message?.id, provider: input.model?.providerID, options: output?.options ?? {} };
         remember(sessionID, { effort: effortFromOptions(entry.request.options) });
@@ -551,6 +557,11 @@ function modelName(model) {
   if (!model) return "";
   if (typeof model === "string") return model;
   return model.modelID ?? model.id ?? model.name ?? model.display_name ?? "";
+}
+
+function providerName(model) {
+  if (!model || typeof model === "string") return "";
+  return model.providerID ?? model.providerId ?? model.provider_id ?? "";
 }
 
 function errorMessage(props) {

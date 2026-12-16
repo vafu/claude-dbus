@@ -15,6 +15,7 @@ pub struct RawHook {
     pub parent_pid: Option<u32>,
     pub app_instance_id: Option<String>,
     pub window_id: Option<String>,
+    pub codex_home: Option<String>,
 }
 
 #[derive(Clone, Debug)]

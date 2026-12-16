@@ -34,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "parent_pid": owning_process_pid(&agent),
         "app_instance_id": app_instance_id,
         "window_id": window_id,
+        "codex_home": std::env::var("CODEX_HOME").ok(),
     });
     let msg_bytes = serde_json::to_vec(&msg)?;
 

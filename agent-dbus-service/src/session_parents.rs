@@ -4,6 +4,7 @@ use agent_dbus_core::path::session_key;
 use tokio::time::{Duration, sleep};
 use tracing::info;
 
+use crate::locus::LinkedSessions;
 use crate::session_store::remove_session;
 use crate::{EndedSessions, SessionParents};
 
@@ -19,6 +20,7 @@ pub(crate) fn start_parent_watcher(
     conn: zbus::Connection,
     ended: EndedSessions,
     session_parents: SessionParents,
+    linked_sessions: LinkedSessions,
 ) {
     tokio::spawn(async move {
         loop {
@@ -41,7 +43,15 @@ pub(crate) fn start_parent_watcher(
                 let still_current =
                     session_parents.lock().await.get(&key).copied() == Some(parent_pid);
                 if still_current {
-                    remove_session(&conn, &ended, &session_parents, agent_name, session_id).await;
+                    remove_session(
+                        &conn,
+                        &ended,
+                        &session_parents,
+                        &linked_sessions,
+                        agent_name,
+                        session_id,
+                    )
+                    .await;
                     info!(
                         agent_name,
                         session_id, parent_pid, "removed session after agent process exited"

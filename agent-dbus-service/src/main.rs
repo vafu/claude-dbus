@@ -12,6 +12,7 @@ use agent_dbus_core::constants::{BUS_NAME, ROOT_PATH, socket_path};
 
 mod dbus;
 mod locus;
+mod provider_usage;
 mod providers;
 mod request_broker;
 mod service;
@@ -109,13 +110,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Duration::from_secs(10 * 60),
     )));
     let session_parents: SessionParents = Arc::new(Mutex::new(HashMap::new()));
+    let linked_sessions = locus::new_linked_sessions();
     providers::codex::compact::start_codex_compact_watcher(conn.clone());
     providers::codex::title::start_codex_title_watcher(conn.clone());
     providers::codex::telemetry::start(conn.clone());
+    provider_usage::start(conn.clone()).await;
     session_parents::start_parent_watcher(
         conn.clone(),
         Arc::clone(&ended),
         Arc::clone(&session_parents),
+        Arc::clone(&linked_sessions),
     );
 
     loop {
@@ -124,8 +128,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let conn = conn.clone();
                 let ended = Arc::clone(&ended);
                 let session_parents = Arc::clone(&session_parents);
+                let linked_sessions = Arc::clone(&linked_sessions);
                 tokio::spawn(async move {
-                    service::handle_hook_connection(stream, conn, ended, session_parents).await;
+                    service::handle_hook_connection(
+                        stream,
+                        conn,
+                        ended,
+                        session_parents,
+                        linked_sessions,
+                    )
+                    .await;
                 });
             }
             Err(e) => info!("Socket accept error: {}", e),

@@ -18,6 +18,7 @@ struct HookMessage {
     parent_pid: Option<u64>,
     app_instance_id: Option<String>,
     window_id: Option<String>,
+    codex_home: Option<String>,
 }
 
 pub(crate) async fn read_raw_hook(stream: &mut tokio::net::UnixStream) -> Option<RawHook> {
@@ -77,6 +78,7 @@ pub(crate) async fn read_raw_hook(stream: &mut tokio::net::UnixStream) -> Option
         parent_pid: msg.parent_pid.and_then(|pid| u32::try_from(pid).ok()),
         app_instance_id: non_empty_string(msg.app_instance_id.as_deref()),
         window_id: non_empty_string(msg.window_id.as_deref()),
+        codex_home: non_empty_string(msg.codex_home.as_deref()),
     })
 }
 

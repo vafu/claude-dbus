@@ -86,13 +86,20 @@ fn apply_patch_command(data: &serde_json::Value) -> Option<&str> {
 }
 
 fn is_claude_edit(data: &serde_json::Value) -> bool {
-    data["tool_name"].as_str() == Some("Edit")
+    // Tool names are compared case-insensitively: Claude Code sends `Edit`,
+    // while OpenCode and pi send the lowercase `edit`.
+    data["tool_name"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("edit"))
         && data["tool_input"]["old_string"].as_str().is_some()
         && data["tool_input"]["new_string"].as_str().is_some()
 }
 
 fn is_claude_write(data: &serde_json::Value) -> bool {
-    data["tool_name"].as_str() == Some("Write") && data["tool_input"]["content"].as_str().is_some()
+    data["tool_name"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("write"))
+        && data["tool_input"]["content"].as_str().is_some()
 }
 
 fn format_file_action(action: &str, data: &serde_json::Value) -> String {

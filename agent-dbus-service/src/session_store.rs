@@ -1,6 +1,7 @@
 use tracing::{debug, warn};
 
 use crate::dbus::{self, SessionObject};
+use crate::locus::LinkedSessions;
 use crate::{EndedSessions, SessionParents};
 use agent_dbus_core::path::{session_key, session_path};
 
@@ -35,6 +36,7 @@ pub(crate) async fn remove_session(
     conn: &zbus::Connection,
     ended: &EndedSessions,
     session_parents: &SessionParents,
+    linked_sessions: &LinkedSessions,
     agent_name: &str,
     session_id: &str,
 ) {
@@ -48,6 +50,7 @@ pub(crate) async fn remove_session(
     let key = session_key(agent_name, session_id);
     ended.lock().await.insert(key.clone());
     session_parents.lock().await.remove(&key);
+    let linked = linked_sessions.lock().await.remove(&key);
     let path = session_path(agent_name, session_id);
     let mut app_instance_id = None;
     let mut window_id = None;
@@ -63,6 +66,10 @@ pub(crate) async fn remove_session(
         if cancelled > 0 {
             debug!(%session_id, cancelled, "cancelled pending requests for removed session");
         }
+    }
+    if let Some(linked) = linked {
+        app_instance_id = linked.app_instance_id;
+        window_id = linked.window_id;
     }
     crate::locus::unlink_session(
         agent_name,

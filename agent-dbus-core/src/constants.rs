@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 pub const BUS_NAME: &str = "io.github.AgentDBus";
 pub const ROOT_PATH: &str = "/io/github/AgentDBus";
+pub const PROVIDERS_PATH: &str = "/io/github/AgentDBus/providers";
 pub const SESSION_INTERFACE: &str = "io.github.AgentDBus1.Session";
+pub const PROVIDERS_INTERFACE: &str = "io.github.AgentDBus1.Providers";
+pub const PROVIDER_INTERFACE: &str = "io.github.AgentDBus1.Provider";
 /// Well-known name an approval UI must own to receive blocking requests.
 ///
 /// Without an owner, `agent-dbus` leaves approval prompts to the agent's own

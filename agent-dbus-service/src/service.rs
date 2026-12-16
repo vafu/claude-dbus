@@ -5,6 +5,7 @@ use tokio::time::{Duration, timeout};
 use tracing::{debug, info, warn};
 
 use crate::dbus::{PendingRequest, SessionObject};
+use crate::locus::LinkedSessions;
 use crate::providers::codex::subagent::{SubagentInfo, codex_subagent_info};
 use crate::providers::codex::title::codex_thread_title;
 use crate::providers::gemini::is_gemini_agent;
@@ -59,6 +60,7 @@ pub async fn handle_hook_connection(
     conn: zbus::Connection,
     ended: EndedSessions,
     session_parents: SessionParents,
+    linked_sessions: LinkedSessions,
 ) {
     let Some(hook) = read_raw_hook(&mut stream).await else {
         return;
@@ -97,6 +99,7 @@ pub async fn handle_hook_connection(
         hook.app_instance_id.clone(),
         hook.window_id.clone(),
     );
+    let codex_home = hook.codex_home.clone();
     // Mark subagent identity on any event carrying lineage, not just the
     // branches below: hook bursts routinely interleave, and the creating
     // event is not guaranteed to be the one holding the lineage.
@@ -117,7 +120,10 @@ pub async fn handle_hook_connection(
     maybe_watch_parent(&session_parents, &agent_name, &session_id, hook.parent_pid).await;
 
     match event.as_str() {
-        "Telemetry" if agent_dbus_core::agent::is_opencode_agent(&agent_name) => {
+        "Telemetry"
+            if agent_dbus_core::agent::is_opencode_agent(&agent_name)
+                || agent_dbus_core::agent::is_pi_agent(&agent_name) =>
+        {
             let mut report = None;
             log_zbus_result(
                 update_session(&conn, &agent_name, &session_id, |d| {
@@ -127,13 +133,20 @@ pub async fn handle_hook_connection(
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
                     );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
+                    );
                     if let Some(cwd) = data["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
                         d.cwd = cwd.to_owned();
                     }
-                    report = crate::providers::opencode::apply_telemetry(d, data);
+                    report = crate::providers::telemetry::apply_telemetry(d, data);
                 })
                 .await,
-                "opencode telemetry",
+                "provider telemetry",
                 &session_id,
             );
             if let Some(report) = report {
@@ -145,7 +158,7 @@ pub async fn handle_hook_connection(
                 {
                     log_zbus_result(
                         SessionObject::token_usage_reported(iface.signal_emitter(), &report).await,
-                        "emit opencode usage",
+                        "emit provider usage",
                         &session_id,
                     );
                 }
@@ -175,6 +188,13 @@ pub async fn handle_hook_connection(
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
                     );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
+                    );
                     if let Some(ctx_pct) = context_pct(data) {
                         d.context_pct = ctx_pct;
                     }
@@ -195,6 +215,7 @@ pub async fn handle_hook_connection(
                 &conn,
                 &ended,
                 &session_parents,
+                &linked_sessions,
                 &agent_name,
                 &session_id,
                 app_instance_id.as_deref(),
@@ -209,6 +230,13 @@ pub async fn handle_hook_connection(
                         &session_id,
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
+                    );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
                     );
                     d.model_name = model.clone();
                     d.cwd = data["cwd"].as_str().unwrap_or("").to_string();
@@ -233,7 +261,15 @@ pub async fn handle_hook_connection(
                 subagent_parent_session_id(&conn, &agent_name, &session_id).await
             };
             if parent_session_id.is_some() {
-                remove_session(&conn, &ended, &session_parents, &agent_name, &session_id).await;
+                remove_session(
+                    &conn,
+                    &ended,
+                    &session_parents,
+                    &linked_sessions,
+                    &agent_name,
+                    &session_id,
+                )
+                .await;
                 info!(agent = %agent_name, session_id = %session_id, "removed subagent session after Stop");
                 return;
             }
@@ -245,6 +281,13 @@ pub async fn handle_hook_connection(
                         &session_id,
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
+                    );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
                     );
                     mark_turn_complete(d);
                     clear_pending_and_attention(d);
@@ -259,7 +302,15 @@ pub async fn handle_hook_connection(
         }
 
         "SessionEnd" => {
-            remove_session(&conn, &ended, &session_parents, &agent_name, &session_id).await;
+            remove_session(
+                &conn,
+                &ended,
+                &session_parents,
+                &linked_sessions,
+                &agent_name,
+                &session_id,
+            )
+            .await;
         }
 
         "Interrupt" => {
@@ -272,6 +323,13 @@ pub async fn handle_hook_connection(
                         &session_id,
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
+                    );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
                     );
                     mark_turn_complete(d);
                     clear_pending_and_attention(d);
@@ -294,6 +352,13 @@ pub async fn handle_hook_connection(
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
                     );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
+                    );
                     mark_turn_complete(d);
                     clear_pending_and_attention(d);
                 })
@@ -311,6 +376,13 @@ pub async fn handle_hook_connection(
                         &session_id,
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
+                    );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
                     );
                     begin_turn(d, SessionState::Thinking);
                     clear_pending_and_attention(d);
@@ -333,6 +405,13 @@ pub async fn handle_hook_connection(
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
                     );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
+                    );
                     set_in_turn_state(d, SessionState::Thinking);
                     d.model_name = model_name(data);
                     d.cwd = data["cwd"].as_str().unwrap_or("").to_string();
@@ -352,6 +431,13 @@ pub async fn handle_hook_connection(
                         &session_id,
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
+                    );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
                     );
                     set_in_turn_state(d, SessionState::ToolUse);
                     d.model_name = model_name(data);
@@ -399,6 +485,13 @@ pub async fn handle_hook_connection(
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
                     );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
+                    );
                     set_in_turn_state(d, SessionState::ToolUse);
                     if is_user_input_tool(data) {
                         d.set_attention_reason("request-user-input");
@@ -421,6 +514,13 @@ pub async fn handle_hook_connection(
                         &session_id,
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
+                    );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
                     );
                     set_in_turn_state(d, SessionState::Thinking);
                     clear_transient_attention(d);
@@ -473,6 +573,13 @@ pub async fn handle_hook_connection(
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
                     );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
+                    );
                     set_in_turn_state(d, SessionState::Compacting);
                     clear_pending_and_attention(d);
                 })
@@ -490,6 +597,13 @@ pub async fn handle_hook_connection(
                         &session_id,
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
+                    );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
                     );
                     if d.state == SessionState::Compacting && !d.task_complete {
                         // PostCompact fires inside the turn; the agent resumes
@@ -512,6 +626,13 @@ pub async fn handle_hook_connection(
                         app_instance_id.as_deref(),
                         window_id.as_deref(),
                     );
+                    apply_provider_metadata(
+                        d,
+                        &agent_name,
+                        &session_id,
+                        codex_home.as_deref(),
+                        data,
+                    );
                     d.model_name = model_name(data);
                     d.cwd = data["cwd"].as_str().unwrap_or("").to_string();
                     apply_usage_limits(d, &agent_name, &session_id, data);
@@ -521,6 +642,14 @@ pub async fn handle_hook_connection(
                 &session_id,
             );
             if should_defer_codex_permission_to_auto_review(&agent_name, data) {
+                sync_transport_link(
+                    &agent_name,
+                    &session_id,
+                    app_instance_id.as_deref(),
+                    window_id.as_deref(),
+                    &linked_sessions,
+                )
+                .await;
                 info!(agent = %agent_name, session_id = %session_id, "deferred codex permission request to auto-review");
                 return;
             }
@@ -529,6 +658,14 @@ pub async fn handle_hook_connection(
                 // Returning without a decision makes Codex (and Claude) fall
                 // back to their own native approval prompt instead of sitting
                 // in "running hook" until the elicitation times out.
+                sync_transport_link(
+                    &agent_name,
+                    &session_id,
+                    app_instance_id.as_deref(),
+                    window_id.as_deref(),
+                    &linked_sessions,
+                )
+                .await;
                 info!(
                     agent = %agent_name,
                     session_id = %session_id,
@@ -819,14 +956,32 @@ pub async fn handle_hook_connection(
     }
 
     if event != "SessionEnd" {
-        crate::locus::link_session(
+        sync_transport_link(
             &agent_name,
             &session_id,
             app_instance_id.as_deref(),
             window_id.as_deref(),
+            &linked_sessions,
         )
         .await;
     }
+}
+
+async fn sync_transport_link(
+    agent_name: &str,
+    session_id: &str,
+    app_instance_id: Option<&str>,
+    window_id: Option<&str>,
+    linked_sessions: &LinkedSessions,
+) {
+    crate::locus::sync_session_link(
+        agent_name,
+        session_id,
+        app_instance_id,
+        window_id,
+        linked_sessions,
+    )
+    .await;
 }
 
 async fn apply_attention_event(
@@ -865,6 +1020,7 @@ async fn supersede_stale_sessions(
     conn: &zbus::Connection,
     ended: &EndedSessions,
     session_parents: &SessionParents,
+    linked_sessions: &LinkedSessions,
     agent_name: &str,
     session_id: &str,
     app_instance_id: Option<&str>,
@@ -880,7 +1036,15 @@ async fn supersede_stale_sessions(
             replaced_by = %session_id,
             "superseding stale session on the same window"
         );
-        remove_session(conn, ended, session_parents, &old_agent, &old_session).await;
+        remove_session(
+            conn,
+            ended,
+            session_parents,
+            linked_sessions,
+            &old_agent,
+            &old_session,
+        )
+        .await;
     }
 }
 
@@ -1035,6 +1199,43 @@ fn apply_transport_metadata(
     if let Some(window_id) = window_id {
         session.window_id = window_id.to_string();
     }
+}
+
+fn apply_provider_metadata(
+    session: &mut SessionObject,
+    agent_name: &str,
+    session_id: &str,
+    codex_home: Option<&str>,
+    data: &serde_json::Value,
+) {
+    if let Some(provider_id) = provider_id(data) {
+        session.provider_id = agent_dbus_core::agent::is_codex_agent(agent_name)
+            .then(|| {
+                crate::providers::codex::provider::provider_id_for_hook(
+                    &provider_id,
+                    codex_home,
+                    session_id,
+                )
+            })
+            .flatten()
+            .unwrap_or(provider_id);
+    }
+}
+
+fn provider_id(data: &serde_json::Value) -> Option<String> {
+    const PATHS: &[&[&str]] = &[
+        &["provider_id"],
+        &["providerID"],
+        &["model_provider_id"],
+        &["model_provider"],
+        &["model", "providerID"],
+        &["model", "provider_id"],
+        &["payload", "thread_settings", "model_provider_id"],
+        &["thread_settings", "model_provider_id"],
+        &["info", "model", "providerID"],
+        &["llm_request", "model_provider"],
+    ];
+    json_string_at_any(data, PATHS).filter(|value| !value.trim().is_empty())
 }
 
 fn json_string_at(value: &serde_json::Value, path: &[&str]) -> Option<String> {
@@ -1372,6 +1573,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn provider_id_accepts_codex_and_opencode_shapes() {
+        assert_eq!(
+            provider_id(&json!({"payload":{"thread_settings":{"model_provider_id":"openrouter"}}})),
+            Some("openrouter".to_string())
+        );
+        assert_eq!(
+            provider_id(&json!({"model":{"providerID":"openrouter"}})),
+            Some("openrouter".to_string())
+        );
+        assert_eq!(
+            provider_id(&json!({"provider_id":"openrouter"})),
+            Some("openrouter".to_string())
+        );
+        assert_eq!(provider_id(&json!({"provider_id":"  "})), None);
+        assert_eq!(provider_id(&json!({})), None);
+    }
+
+    #[test]
+    fn provider_metadata_preserves_last_known_value_when_absent() {
+        let mut session = SessionObject::new("codex", "session-1");
+        apply_provider_metadata(
+            &mut session,
+            "codex",
+            "session-1",
+            None,
+            &json!({"model_provider_id":"openrouter-personal"}),
+        );
+        assert_eq!(session.provider_id, "openrouter-personal");
+        apply_provider_metadata(&mut session, "codex", "session-1", None, &json!({}));
+        assert_eq!(session.provider_id, "openrouter-personal");
+    }
+
+    #[test]
     fn codex_thread_title_json_preserves_multiline_title() {
         let output = r#"[{"title":"first line\nsecond line"}]"#;
 
@@ -1544,6 +1778,27 @@ mod tests {
         assert_eq!(
             detail.text,
             "--- /tmp/example.txt\n+++ /tmp/example.txt\n@@\n-old line\n-same\n+new line\n+same\n"
+        );
+    }
+
+    #[test]
+    fn pi_lowercase_edit_permission_detail_builds_diff() {
+        let data = json!({
+            "tool_name": "edit",
+            "tool_input": {
+                "path": "/tmp/example.txt",
+                "file_path": "/tmp/example.txt",
+                "old_string": "old",
+                "new_string": "new"
+            }
+        });
+
+        let detail = build_permission_detail(&data);
+
+        assert_eq!(detail.kind, "diff");
+        assert_eq!(
+            detail.text,
+            "--- /tmp/example.txt\n+++ /tmp/example.txt\n@@\n-old\n+new\n"
         );
     }
 

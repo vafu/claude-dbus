@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 struct Parser {
     model: String,
+    provider: String,
     effort: String,
     turn: String,
     totals: TokenUsage,
@@ -36,6 +37,15 @@ fn counters(value: &serde_json::Value) -> TokenUsage {
 impl Parser {
     fn observe(&mut self, entry: &serde_json::Value, baseline: bool) -> Option<UsageReport> {
         let p = &entry["payload"];
+        if entry["type"] == "event_msg" && p["type"] == "thread_settings_applied" {
+            if let Some(provider) = p["thread_settings"]["model_provider_id"].as_str() {
+                self.provider = provider.to_owned();
+            }
+            if let Some(model) = p["thread_settings"]["model"].as_str() {
+                self.model = model.to_owned();
+            }
+            return None;
+        }
         if entry["type"] == "turn_context" {
             if let Some(model) = p["model"].as_str() {
                 self.model = model.to_owned();
@@ -110,9 +120,18 @@ impl Parser {
             totals: self.totals.clone(),
         })
     }
-    fn apply(&self, session: &mut SessionObject) {
+    fn apply(&self, _session_id: &str, session: &mut SessionObject) {
         if !self.model.is_empty() {
             session.model_name = self.model.clone();
+        }
+        if !self.provider.is_empty() {
+            match super::provider::provider_id_for_session(&self.provider) {
+                Some(provider_id) => session.provider_id = provider_id,
+                None if self.provider != "openrouter" || session.provider_id.is_empty() => {
+                    session.provider_id = self.provider.clone();
+                }
+                None => {}
+            }
         }
         if !self.effort.is_empty() {
             session.reasoning_effort = self.effort.clone();
@@ -223,7 +242,7 @@ pub(crate) async fn update_hook(
         if s.model_name == "unknown" && !previous_model.is_empty() {
             s.model_name = previous_model;
         }
-        reader.parser.apply(s);
+        reader.parser.apply(id, s);
     })
     .await?;
     emit(conn, id, reports).await
@@ -233,7 +252,8 @@ pub(crate) async fn drain(conn: &zbus::Connection, id: &str, remove: bool) -> zb
     let mut entries = readers().lock().await;
     if let Some(reader) = entries.get_mut(id) {
         let reports = reader.read(id);
-        crate::dbus::update_existing_session(conn, "codex", id, |s| reader.parser.apply(s)).await?;
+        crate::dbus::update_existing_session(conn, "codex", id, |s| reader.parser.apply(id, s))
+            .await?;
         emit(conn, id, reports).await?;
     }
     if remove {
@@ -319,6 +339,21 @@ mod tests {
         let b = p.observe(&usage(20, 4), false).unwrap();
         assert_eq!(b.model, "b");
         assert_eq!(b.reasoning_effort, "unknown");
+    }
+
+    #[test]
+    fn thread_settings_supply_provider_identity() {
+        let mut p = Parser::default();
+        assert!(
+            p.observe(
+                &json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
+                    "thread_settings":{"model":"openrouter/model","model_provider_id":"openrouter"}}}),
+                false
+            )
+            .is_none()
+        );
+        assert_eq!(p.model, "openrouter/model");
+        assert_eq!(p.provider, "openrouter");
     }
     #[test]
     fn rate_only_and_context_sentinels_do_not_fabricate_usage() {

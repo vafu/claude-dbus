@@ -2,8 +2,8 @@
 
 This repository implements `agent-dbus`: a Rust D-Bus bridge for agentic coding
 tool lifecycle hooks. Despite the repository name, the service is tool-agnostic:
-Claude Code, Codex, Gemini CLI, and future hook-capable agents should all map
-into the same stable D-Bus surface.
+Claude Code, Codex, Gemini CLI, pi, and future hook-capable agents should all
+map into the same stable D-Bus surface.
 
 ## First Steps
 
@@ -35,11 +35,18 @@ into the same stable D-Bus surface.
 - `agent-dbus-service/src/providers` owns provider-specific helpers such as
   Codex parent-process cleanup, Codex compact log watching, Codex subagent
   metadata, Gemini aliases, OpenCode permission replies and subagent
-  metadata, and metrics parsing.
+  metadata, provider-neutral telemetry normalization, and metrics parsing.
+- `agent-dbus-service/src/provider_usage` owns the multi-account provider
+  registry, OpenRouter key usage polling, and the provider D-Bus manager and
+  child objects. It must never publish or log key material or key-file paths.
 - `opencode-plugin/agent-dbus.js` is the OpenCode plugin that forwards
   OpenCode session/tool/permission lifecycle into `agent-hook` events. It is
   plain JavaScript with no dependencies so users can copy it into their
   OpenCode plugin directory without a build step.
+- `pi-extension/agent-dbus.ts` is the pi extension that forwards pi session,
+  turn, tool, compaction, and usage lifecycle into `agent-hook` events. It is
+  self-contained TypeScript so users can copy it into their pi extension
+  directory without a build step. Approvals are opt-in.
 - `agent-dbus-locusfs-proxy` is optional legacy/adjacent integration that mirrors
   active AgentDBus sessions into LocusFS graph nodes. The main service does not
   write LocusFS directly.
@@ -90,8 +97,8 @@ Important compatibility rules:
 
 - Keep `SessionId`, `AgentName`, `AppInstanceId`, `WindowId`, `State`,
   `TaskComplete`, `RequiresAttention`, `AttentionReasons`, pending request
-  properties, model/cwd/usage metrics, and subagent metadata stable unless a
-  migration is intentional.
+  properties, model/provider/cwd/usage metrics, and subagent metadata stable
+  unless a migration is intentional.
 - Methods `RespondToElicitation` and `RespondToElicitationById` must continue
   to answer the oldest or id-specific pending request.
 - Preserve ObjectManager behavior so clients can discover active sessions
@@ -111,7 +118,8 @@ Important compatibility rules:
   "hook_pid": 123,
   "parent_pid": 456,
   "app_instance_id": "app-instance:...",
-  "window_id": "7"
+  "window_id": "7",
+  "codex_home": "/home/user/.codex-personal"
 }
 ```
 
@@ -120,6 +128,8 @@ Rules:
 - `agent-hook <agent> <EventName>` is the normal form.
 - If the agent argument is omitted, `agent-hook` uses `$AGENT_DBUS_AGENT`, then
   `agent`.
+- Forward `CODEX_HOME` from the hook process so Codex sessions can resolve the
+  same key-file provider id as the profile that launched them.
 - For Gemini, print `{}` when there is no blocking response so Gemini sees a
   successful JSON hook result.
 - Keep the socket protocol simple: client writes JSON, shuts down write half,
@@ -254,6 +264,8 @@ Useful commands:
 
 ```sh
 CARGO_TARGET_DIR=/tmp/agent-dbus-target cargo test --workspace
+node --test opencode-plugin/agent-dbus.test.mjs
+node --test pi-extension/agent-dbus.test.mjs
 cargo fmt --check
 ```
 
