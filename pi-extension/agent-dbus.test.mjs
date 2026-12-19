@@ -31,9 +31,30 @@ process.stdin.on("end", () => {
 function fakePi() {
   const handlers = new Map();
   const flags = new Map();
+  const bus = new Map();
+  const emitted = [];
   return {
     handlers,
     flags,
+    emitted,
+    events: {
+      on(channel, handler) {
+        const list = bus.get(channel) ?? [];
+        list.push(handler);
+        bus.set(channel, list);
+        return () => {
+          const current = bus.get(channel) ?? [];
+          const idx = current.indexOf(handler);
+          if (idx >= 0) current.splice(idx, 1);
+        };
+      },
+      emit(channel, payload) {
+        emitted.push({ channel, payload });
+        for (const handler of [...(bus.get(channel) ?? [])]) {
+          handler(payload);
+        }
+      },
+    },
     on(type, handler) {
       const list = handlers.get(type) ?? [];
       list.push(handler);
@@ -580,4 +601,152 @@ test("effort and permission parsing match the agent-dbus vocabulary", () => {
     ),
     "deny",
   );
+});
+
+test("background task host API drives waiting and idle state transitions", async (t) => {
+  const f = await fixture(t);
+  const ctx = f.ctx();
+  const REQUEST_CHANNEL = "pi-background-tasks:host:request:v1";
+  const RESPONSE_CHANNEL = "pi-background-tasks:host:response:v1";
+  const CHANGED_CHANNEL = "pi-background-tasks:host:changed:v1";
+
+  await f.pi.emit("session_start", { reason: "startup" }, ctx);
+  const sub = f.pi.emitted.find(
+    (item) =>
+      item.channel === REQUEST_CHANNEL && item.payload.operation === "subscribe",
+  );
+  assert.ok(sub, "expected subscribe request on session_start");
+
+  f.pi.events.emit(RESPONSE_CHANNEL, {
+    schema_version: "pi-background-tasks.host-response.v1",
+    request_id: sub.payload.request_id,
+    operation: "subscribe",
+    ok: true,
+    result: {
+      leaseId: "lease-1",
+      activationId: "act-1",
+      counts: { running: 0 },
+    },
+  });
+
+  // Running tasks while unsettled should not emit waiting.
+  await f.pi.emit("before_agent_start", {}, ctx);
+  f.pi.events.emit(CHANGED_CHANNEL, {
+    schema_version: "pi-background-tasks.host-changed.v1",
+    kind: "changed",
+    counts: { running: 2 },
+  });
+  let events = await f.events();
+  assert.equal(
+    events.some((e) => e.data?.state === "waiting"),
+    false,
+  );
+
+  // Settling while tasks are running sends Stop with state: "waiting" and count.
+  await f.pi.emit("agent_settled", {}, ctx);
+  events = await f.events();
+  const stop = events.find((e) => e.event === "Stop");
+  assert.equal(stop?.data?.state, "waiting");
+  assert.equal(stop?.data?.waiting_task_count, 2);
+
+  // Decrementing from 2 -> 1 while settled updates waiting_task_count.
+  f.pi.events.emit(CHANGED_CHANNEL, {
+    schema_version: "pi-background-tasks.host-changed.v1",
+    kind: "changed",
+    counts: { running: 1 },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  events = await f.events();
+  assert.equal(
+    events.some(
+      (e) =>
+        e.event === "UpdateState" &&
+        e.data?.state === "waiting" &&
+        e.data?.waiting_task_count === 1,
+    ),
+    true,
+  );
+
+  // Draining to 0 while settled transitions back to idle with count 0.
+  f.pi.events.emit(CHANGED_CHANNEL, {
+    schema_version: "pi-background-tasks.host-changed.v1",
+    kind: "changed",
+    counts: { running: 0 },
+  });
+  // Wait briefly for queued fire() hook to flush.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  events = await f.events();
+  assert.equal(
+    events.some(
+      (e) =>
+        e.event === "UpdateState" &&
+        e.data?.state === "idle" &&
+        e.data?.waiting_task_count === 0,
+    ),
+    true,
+  );
+
+  // Starting another task while settled transitions back to waiting.
+  f.pi.events.emit(CHANGED_CHANNEL, {
+    schema_version: "pi-background-tasks.host-changed.v1",
+    kind: "changed",
+    counts: { running: 1 },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  events = await f.events();
+  assert.equal(
+    events.some(
+      (e) =>
+        e.event === "UpdateState" &&
+        e.data?.state === "waiting" &&
+        e.data?.waiting_task_count === 1,
+    ),
+    true,
+  );
+
+  // Host ready re-subscribes.
+  const subsBefore = f.pi.emitted.filter(
+    (item) =>
+      item.channel === REQUEST_CHANNEL && item.payload.operation === "subscribe",
+  ).length;
+  f.pi.events.emit(CHANGED_CHANNEL, {
+    schema_version: "pi-background-tasks.host-changed.v1",
+    kind: "ready",
+    counts: { running: 1 },
+  });
+  const subsAfter = f.pi.emitted.filter(
+    (item) =>
+      item.channel === REQUEST_CHANNEL && item.payload.operation === "subscribe",
+  ).length;
+  assert.equal(subsAfter, subsBefore + 1);
+
+  // Simulate response for re-subscribe and verify reload unsubscribes.
+  const sub2 = f.pi.emitted
+    .filter(
+      (item) =>
+        item.channel === REQUEST_CHANNEL && item.payload.operation === "subscribe",
+    )
+    .at(-1);
+  f.pi.events.emit(RESPONSE_CHANNEL, {
+    schema_version: "pi-background-tasks.host-response.v1",
+    request_id: sub2.payload.request_id,
+    operation: "subscribe",
+    ok: true,
+    result: {
+      leaseId: "lease-2",
+      activationId: "act-2",
+      counts: { running: 0 },
+    },
+  });
+  await f.pi.emit("session_shutdown", { reason: "reload" }, ctx);
+  const unsub = f.pi.emitted.find(
+    (item) =>
+      item.channel === REQUEST_CHANNEL && item.payload.operation === "unsubscribe",
+  );
+  assert.ok(unsub, "expected unsubscribe request on reload shutdown");
+  assert.equal(unsub.payload.payload.leaseId, "lease-2");
+  assert.equal(unsub.payload.payload.activationId, "act-2");
+  assert.equal(unsub.payload.payload.sequence, 1);
+  events = await f.events();
+  assert.equal(events.some((e) => e.event === "SessionEnd"), false);
 });

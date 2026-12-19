@@ -151,6 +151,7 @@ pub struct SessionObject {
     pub session_title: String,
     pub state: SessionState,
     pub task_complete: bool,
+    pub waiting_task_count: u32,
     pub requires_attention: bool,
     pub context_pct: f64,
     pub model_name: String,
@@ -185,6 +186,7 @@ struct SessionSnapshot {
     session_title: String,
     state: SessionState,
     task_complete: bool,
+    waiting_task_count: u32,
     requires_attention: bool,
     attention_reasons: Vec<String>,
     context_pct: f64,
@@ -229,6 +231,7 @@ impl Default for SessionObject {
             session_title: String::new(),
             state: SessionState::NoSession,
             task_complete: false,
+            waiting_task_count: 0,
             requires_attention: false,
             context_pct: 0.0,
             model_name: String::new(),
@@ -372,6 +375,7 @@ impl SessionObject {
             session_title: self.session_title.clone(),
             state: self.state.clone(),
             task_complete: self.task_complete,
+            waiting_task_count: self.waiting_task_count,
             requires_attention: self.requires_attention,
             attention_reasons: self
                 .attention_reasons_value()
@@ -733,6 +737,9 @@ async fn emit_changed_properties(
     if before.task_complete != after.task_complete {
         iface.task_complete_changed(emitter).await?;
     }
+    if before.waiting_task_count != after.waiting_task_count {
+        iface.waiting_task_count_changed(emitter).await?;
+    }
     if before.requires_attention != after.requires_attention {
         iface.requires_attention_changed(emitter).await?;
     }
@@ -877,6 +884,11 @@ impl SessionObject {
     #[zbus(property)]
     fn task_complete(&self) -> bool {
         self.task_complete
+    }
+
+    #[zbus(property)]
+    fn waiting_task_count(&self) -> u32 {
+        self.waiting_task_count
     }
 
     #[zbus(property)]

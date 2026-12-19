@@ -24,6 +24,12 @@ const PERMISSION_TIMEOUT_MS = 590_000;
 const MAX_ARGS_BYTES = 200_000;
 const MAX_TRACKED_EVENTS = 4096;
 const APPROVAL_TOOLS = new Set(["bash", "powershell", "edit", "write"]);
+const BG_HOST_REQUEST_CHANNEL = "pi-background-tasks:host:request:v1";
+const BG_HOST_RESPONSE_CHANNEL = "pi-background-tasks:host:response:v1";
+const BG_HOST_CHANGED_CHANNEL = "pi-background-tasks:host:changed:v1";
+const BG_HOST_REQUEST_SCHEMA = "pi-background-tasks.host-request.v1";
+const BG_HOST_RESPONSE_SCHEMA = "pi-background-tasks.host-response.v1";
+const BG_HOST_CHANGED_SCHEMA = "pi-background-tasks.host-changed.v1";
 
 type TokenMap = Record<string, number>;
 
@@ -51,6 +57,8 @@ interface SessionMeta {
   eventOrder: string[];
   delivery: Promise<unknown>;
   lastStopReason: string;
+  settled: boolean;
+  reportedWaitingCount: number;
   ended: boolean;
 }
 
@@ -243,6 +251,131 @@ function approvalsEnabled(pi: ExtensionAPI): boolean {
 export default function agentDbusExtension(pi: ExtensionAPI): void {
   const meta = new Map<string, SessionMeta>();
   let cachedSessionId = "";
+  const bgClientId = `agent-dbus:${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
+  let bgSeq = 0;
+  let bgLease: { leaseId: string; activationId: string; sequence: number } | null = null;
+  let bgSubscribeRequestId: string | null = null;
+  let bgRunningCount = 0;
+  const bgUnsubs: Array<() => void> = [];
+
+  function bgRequestId(prefix: string): string {
+    bgSeq += 1;
+    return `agent-dbus-${prefix}-${process.pid}-${bgSeq}`;
+  }
+
+  function applyBgRunningCount(raw: unknown): void {
+    const count =
+      typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : 0;
+    bgRunningCount = count;
+    if (!cachedSessionId) return;
+    const entry = cached(cachedSessionId);
+    if (entry.ended || !entry.settled) return;
+    if (count > 0 && entry.reportedWaitingCount !== count) {
+      entry.reportedWaitingCount = count;
+      void fire("UpdateState", cachedSessionId, {
+        state: "waiting",
+        waiting_task_count: count,
+      });
+    } else if (count === 0 && entry.reportedWaitingCount > 0) {
+      entry.reportedWaitingCount = 0;
+      void fire("UpdateState", cachedSessionId, {
+        state: "idle",
+        waiting_task_count: 0,
+      });
+    }
+  }
+
+  function subscribeBgHost(): void {
+    const events = (pi as any).events;
+    if (!events || typeof events.emit !== "function" || bgLease || bgSubscribeRequestId) {
+      return;
+    }
+    const requestId = bgRequestId("sub");
+    bgSubscribeRequestId = requestId;
+    try {
+      events.emit(BG_HOST_REQUEST_CHANNEL, {
+        schema_version: BG_HOST_REQUEST_SCHEMA,
+        request_id: requestId,
+        operation: "subscribe",
+        payload: { clientId: bgClientId },
+      });
+    } catch {
+      bgSubscribeRequestId = null;
+    }
+  }
+
+  function unsubscribeBgHost(): void {
+    const events = (pi as any).events;
+    const lease = bgLease;
+    bgLease = null;
+    bgSubscribeRequestId = null;
+    if (!events || typeof events.emit !== "function" || !lease) return;
+    lease.sequence += 1;
+    try {
+      events.emit(BG_HOST_REQUEST_CHANNEL, {
+        schema_version: BG_HOST_REQUEST_SCHEMA,
+        request_id: bgRequestId("unsub"),
+        operation: "unsubscribe",
+        payload: {
+          leaseId: lease.leaseId,
+          activationId: lease.activationId,
+          sequence: lease.sequence,
+        },
+      });
+    } catch {}
+  }
+
+  function attachBgHost(): void {
+    const events = (pi as any).events;
+    if (!events || typeof events.on !== "function" || bgUnsubs.length > 0) return;
+    try {
+      const unsubResponse = events.on(BG_HOST_RESPONSE_CHANNEL, (frame: any) => {
+        if (
+          !frame ||
+          frame.schema_version !== BG_HOST_RESPONSE_SCHEMA ||
+          frame.request_id !== bgSubscribeRequestId ||
+          frame.operation !== "subscribe"
+        ) {
+          return;
+        }
+        bgSubscribeRequestId = null;
+        if (!frame.ok || !frame.result) return;
+        const { leaseId, activationId, counts } = frame.result;
+        if (typeof leaseId === "string" && typeof activationId === "string") {
+          bgLease = { leaseId, activationId, sequence: 0 };
+        }
+        applyBgRunningCount(counts?.running);
+      });
+      const unsubChanged = events.on(BG_HOST_CHANGED_CHANNEL, (frame: any) => {
+        if (!frame || frame.schema_version !== BG_HOST_CHANGED_SCHEMA) return;
+        if (frame.kind === "ready") {
+          bgLease = null;
+          bgSubscribeRequestId = null;
+          subscribeBgHost();
+        } else if (frame.kind === "closed") {
+          bgLease = null;
+          bgSubscribeRequestId = null;
+          applyBgRunningCount(0);
+        } else if (frame.kind === "changed") {
+          applyBgRunningCount(frame.counts?.running);
+        }
+      });
+      if (typeof unsubResponse === "function") bgUnsubs.push(unsubResponse);
+      if (typeof unsubChanged === "function") bgUnsubs.push(unsubChanged);
+    } catch {}
+  }
+
+  function detachBgHost(): void {
+    unsubscribeBgHost();
+    while (bgUnsubs.length > 0) {
+      const unsub = bgUnsubs.pop();
+      try {
+        unsub?.();
+      } catch {}
+    }
+  }
+
+  attachBgHost();
 
   try {
     pi.registerFlag(FLAG_APPROVALS, {
@@ -268,6 +401,8 @@ export default function agentDbusExtension(pi: ExtensionAPI): void {
         eventOrder: [],
         delivery: Promise.resolve(""),
         lastStopReason: "",
+        settled: false,
+        reportedWaitingCount: 0,
         ended: false,
       };
       meta.set(sessionId, entry);
@@ -381,6 +516,12 @@ export default function agentDbusExtension(pi: ExtensionAPI): void {
       const entry = cached(sessionId);
       entry.ended = false;
       entry.lastStopReason = "";
+      attachBgHost();
+      subscribeBgHost();
+      if (event.reason !== "reload") {
+        entry.settled = false;
+        entry.reportedWaitingCount = 0;
+      }
       syncMeta(entry, ctx);
       const baseline = baselineFromContext(ctx);
       entry.baseline = { ...baseline.totals };
@@ -423,6 +564,8 @@ export default function agentDbusExtension(pi: ExtensionAPI): void {
       if (!sessionId) return;
       const entry = cached(sessionId);
       entry.lastStopReason = "";
+      entry.settled = false;
+      entry.reportedWaitingCount = 0;
       syncMeta(entry, ctx);
       await fire("UserPromptSubmit", sessionId);
     } catch {}
@@ -596,7 +739,16 @@ export default function agentDbusExtension(pi: ExtensionAPI): void {
       const entry = cached(sessionId);
       const reason = entry.lastStopReason;
       entry.lastStopReason = "";
-      await fire(reason === "aborted" ? "Interrupt" : "Stop", sessionId);
+      entry.settled = true;
+      const waitingCount = reason !== "aborted" ? bgRunningCount : 0;
+      entry.reportedWaitingCount = waitingCount;
+      await fire(
+        reason === "aborted" ? "Interrupt" : "Stop",
+        sessionId,
+        waitingCount > 0
+          ? { state: "waiting", waiting_task_count: waitingCount }
+          : { waiting_task_count: 0 },
+      );
     } catch {}
   });
 
@@ -664,6 +816,7 @@ export default function agentDbusExtension(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async (event) => {
     try {
+      detachBgHost();
       const sessionId = cachedSessionId;
       if (!sessionId || event.reason === "reload") return;
       const entry = cached(sessionId);

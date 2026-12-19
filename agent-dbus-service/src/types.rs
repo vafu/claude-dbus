@@ -6,6 +6,7 @@ pub enum SessionState {
     Thinking,
     ToolUse,
     Compacting,
+    Waiting,
 }
 
 impl SessionState {
@@ -16,6 +17,7 @@ impl SessionState {
             Self::Thinking => "thinking",
             Self::ToolUse => "tool-use",
             Self::Compacting => "compacting",
+            Self::Waiting => "waiting",
         }
     }
 }

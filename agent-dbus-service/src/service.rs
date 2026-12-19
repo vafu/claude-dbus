@@ -290,6 +290,10 @@ pub async fn handle_hook_connection(
                         data,
                     );
                     mark_turn_complete(d);
+                    if hook_state(data) == Some(SessionState::Waiting) {
+                        d.state = SessionState::Waiting;
+                        d.waiting_task_count = hook_waiting_task_count(data).unwrap_or(0);
+                    }
                     clear_pending_and_attention(d);
                     d.model_name = model.clone();
                     d.cwd = data["cwd"].as_str().unwrap_or("").to_string();
@@ -1286,8 +1290,36 @@ fn hook_task_complete(data: &serde_json::Value) -> Option<bool> {
     json_bool_at_any(data, paths)
 }
 
+fn hook_waiting_task_count(data: &serde_json::Value) -> Option<u32> {
+    let paths: &[&[&str]] = &[
+        &["waiting_task_count"],
+        &["waitingTaskCount"],
+        &["payload", "waiting_task_count"],
+        &["payload", "waitingTaskCount"],
+    ];
+    for path in paths {
+        let mut cursor = data;
+        let mut found = true;
+        for key in *path {
+            if let Some(next) = cursor.get(*key) {
+                cursor = next;
+            } else {
+                found = false;
+                break;
+            }
+        }
+        if found {
+            if let Some(value) = cursor.as_u64() {
+                return Some(u32::try_from(value).unwrap_or(u32::MAX));
+            }
+        }
+    }
+    None
+}
+
 fn apply_update_state(session: &mut SessionObject, data: &serde_json::Value) {
     let requested_state = hook_state(data);
+    let requested_waiting_count = hook_waiting_task_count(data);
     let completes = hook_task_complete(data) == Some(true);
 
     if completes {
@@ -1300,9 +1332,24 @@ fn apply_update_state(session: &mut SessionObject, data: &serde_json::Value) {
     // honoring it would let that hook resurrect the finished turn.
     match requested_state {
         Some(state) if session.task_complete && is_in_turn_state(&state) => {}
-        Some(state) => session.state = state,
-        None if session.state == SessionState::NoSession => session.state = SessionState::Idle,
-        None => {}
+        Some(SessionState::Waiting) => {
+            session.state = SessionState::Waiting;
+            session.waiting_task_count =
+                requested_waiting_count.unwrap_or(session.waiting_task_count);
+        }
+        Some(state) => {
+            session.state = state;
+            session.waiting_task_count = 0;
+        }
+        None if session.state == SessionState::NoSession => {
+            session.state = SessionState::Idle;
+            session.waiting_task_count = 0;
+        }
+        None => {
+            if let Some(count) = requested_waiting_count {
+                session.waiting_task_count = count;
+            }
+        }
     }
 }
 
@@ -1322,11 +1369,13 @@ fn set_in_turn_state(session: &mut SessionObject, state: SessionState) {
 fn begin_turn(session: &mut SessionObject, state: SessionState) {
     session.state = state;
     session.task_complete = false;
+    session.waiting_task_count = 0;
 }
 
 fn mark_turn_complete(session: &mut SessionObject) {
     session.state = SessionState::Idle;
     session.task_complete = true;
+    session.waiting_task_count = 0;
 }
 
 async fn handle_elicitation_event(
@@ -1556,6 +1605,7 @@ fn parse_session_state(state: &str) -> Option<SessionState> {
         "thinking" | "working" | "running" | "busy" => Some(SessionState::Thinking),
         "tool-use" | "tool" | "tooluse" => Some(SessionState::ToolUse),
         "compacting" | "compact" | "compressing" | "compress" => Some(SessionState::Compacting),
+        "waiting" => Some(SessionState::Waiting),
         _ => None,
     }
 }
@@ -2117,6 +2167,38 @@ mod tests {
 
         set_in_turn_state(&mut session, SessionState::Compacting);
         assert!(matches!(session.state, SessionState::Idle));
+        assert!(session.task_complete);
+    }
+
+    #[test]
+    fn waiting_state_updates_after_completion_and_returns_to_idle() {
+        assert!(matches!(
+            hook_state(&json!({ "state": "waiting" })),
+            Some(SessionState::Waiting)
+        ));
+        assert_eq!(SessionState::Waiting.as_str(), "waiting");
+
+        let mut session = SessionObject::new("pi", "session-1");
+        mark_turn_complete(&mut session);
+
+        apply_update_state(
+            &mut session,
+            &json!({ "state": "waiting", "waiting_task_count": 3 }),
+        );
+        assert!(matches!(session.state, SessionState::Waiting));
+        assert_eq!(session.waiting_task_count, 3);
+        assert!(session.task_complete);
+
+        apply_update_state(
+            &mut session,
+            &json!({ "state": "waiting", "waiting_task_count": 2 }),
+        );
+        assert!(matches!(session.state, SessionState::Waiting));
+        assert_eq!(session.waiting_task_count, 2);
+
+        apply_update_state(&mut session, &json!({ "state": "idle" }));
+        assert!(matches!(session.state, SessionState::Idle));
+        assert_eq!(session.waiting_task_count, 0);
         assert!(session.task_complete);
     }
 
